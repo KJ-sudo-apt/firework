@@ -528,6 +528,22 @@ window.fireSound = (() => {
   let ctx,master,limiter,enabled=false,paused=false,previous='';
   let lastReport=-1, liftTime=-1, burstTime=-1, count=0;
   const audible=()=>enabled&&!paused&&!document.hidden;
+  const mobile=matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints||0)>1;
+  let recording=false, retryTimer;
+  function route(){
+    try{
+      const session=navigator.audioSession;
+      if(!session)return;
+      const type=recording?'play-and-record':audible()?'playback':'auto';
+      if(session.type!==type)session.type=type;
+    }catch{/* Optional on older phones. */}
+  }
+  function resume(){
+    if(!audible()||!ctx||ctx.state==='running')return;
+    ctx.resume().catch(()=>{});
+  }
+  for(const event of ['touchend','click','keydown','pageshow'])
+    window.addEventListener(event,resume,{capture:true,passive:true});
   function setup(){
     ctx=new (window.AudioContext||window.webkitAudioContext)();
     master=ctx.createGain();
@@ -539,7 +555,16 @@ window.fireSound = (() => {
     limiter.attack.value=.002;
     limiter.release.value=.24;
     limiter.connect(master);
-    master.connect(ctx.destination);
+    if(mobile && ctx.createWaveShaper){
+      // Preserve quiet detail, round off peaks from overlapping bursts.
+      const soft=ctx.createWaveShaper();
+      soft.curve=Float32Array.from({length:4097},(_,i)=>{
+        const x=i/2048-1;
+        return .96*Math.tanh(1.35*x);
+      });
+      master.connect(soft);
+      soft.connect(ctx.destination);
+    }else master.connect(ctx.destination);
     for(const [label,pcm] of Object.entries(window.fireSamples)){
       const bytes=atob(pcm), n=bytes.length/2;
       const track=ctx.createBuffer(1,n,24000);
@@ -555,7 +580,7 @@ window.fireSound = (() => {
     const src=ctx.createBufferSource(),gain=ctx.createGain();
     src.buffer=sounds[name];
     src.playbackRate.value=speed;
-    gain.gain.value=level;
+    gain.gain.value=level*(mobile?1.65:1);
     src.connect(gain);
     let out=gain;
     if(ctx.createStereoPanner){
@@ -571,10 +596,12 @@ window.fireSound = (() => {
     src.start(ctx.currentTime+delay);
   }
   function sync(){
+    route();
+    clearTimeout(retryTimer);
     if(!ctx)return;
     const now=ctx.currentTime;
-    master.gain.setTargetAtTime(audible()?.85:0,now,.012);
-    if(audible())ctx.resume().catch(()=>{});
+    master.gain.setTargetAtTime(audible()?(mobile?1.18:.85):0,now,.012);
+    if(audible())resume();
     else{
       for(const {src,gain} of voices){
         gain.gain.setTargetAtTime(0,now,.008);
@@ -586,12 +613,26 @@ window.fireSound = (() => {
   }
   document.addEventListener('visibilitychange',sync);
   return {
-    enable(on){
-      if(on&&!ctx){
-        try{setup()}catch{ctx?.close().catch(()=>{});ctx=null;return false}
-      }
+    microphone(on){
+      recording=on;
+      route();
+      resume();
+    },
+    enable(on,blocked){
       enabled=!!on;
-      sync();return enabled;
+      route();
+      if(on&&!ctx){
+        try{setup()}catch{ctx?.close().catch(()=>{});ctx=null;enabled=false;route();return false}
+      }
+      sync();
+      if(audible()){
+        // Start a short real sound within the button's user gesture.
+        play('lift',.5,.32,1,0);
+        if(blocked)retryTimer=setTimeout(()=>{
+          if(audible()&&ctx.state!=='running')blocked();
+        },1600);
+      }
+      return enabled;
     },
     pause(on){paused=!!on;sync()},
     recentReport(){
@@ -599,13 +640,13 @@ window.fireSound = (() => {
       return audible()&&t>0&&t<.31;
     },
     launch(x,flightTime){
-      if(!audible()||voices.size>24||ctx.currentTime-liftTime<.11)return;
+      if(!audible()||ctx.state==="suspended"||ctx.state==="interrupted"||voices.size>24||ctx.currentTime-liftTime<.11)return;
       liftTime=ctx.currentTime;
       // The lifting charge is far quieter than the burst. No pitched whistle.
       play('lift',x,(.073+.046*random())*clamp(flightTime,.55,1),.87+.23*random(),.045+random()*.025);
     },
     burst(x,strength,type){
-      if(!audible()||voices.size>32)return;
+      if(!audible()||ctx.state==="suspended"||ctx.state==="interrupted"||voices.size>32)return;
       const dt=ctx.currentTime-burstTime;
       if(dt<.048){if(++count>2)return}
       else {count=1;burstTime=ctx.currentTime}
@@ -1360,6 +1401,7 @@ function listenToSnaps(ui) {
     s.stream?.getTracks().forEach(track=>track.stop());
     s.source?.disconnect();s.node?.disconnect();s.silence?.disconnect();
     if(s.ctx?.state!=='closed')s.ctx?.close().catch(()=>{});
+    fireSound.microphone(false);
     ui.end();
   }
   async function start(){
@@ -1368,6 +1410,7 @@ function listenToSnaps(ui) {
       return ui.fail('当前页面无法访问麦克风。请用 Safari 或 Chrome 打开 HTTPS 网页，也可以直接点击夜空。');
     const s=current={};
     try{
+      fireSound.microphone(true);
       const Audio=window.AudioContext||window.webkitAudioContext;
       const ctx=s.ctx=new Audio({latencyHint:'interactive'});
       const resume=ctx.resume().catch(()=>{});
@@ -1703,7 +1746,11 @@ function listenToSnaps(ui) {
   positionSnap();snapSlot.addEventListener('change',positionSnap);
   motion.addEventListener?.('change',e=>{if(e.matches)setAuto(false)});
   audio.onclick=()=>{
-    const was=pressed(audio),on=fireSound.enable(!was);
+    const was=pressed(audio),on=fireSound.enable(!was,()=>{
+      fireSound.enable(false);
+      press(audio,false);audio.setAttribute('aria-label','开启音效');
+      toast('声音未能启动，请再点一次小喇叭');
+    });
     press(audio,on);audio.setAttribute('aria-label',on?'关闭音效':'开启音效');
     if(!was&&!on)toast('当前浏览器不支持音效');
   };
